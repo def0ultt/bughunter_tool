@@ -1,0 +1,34 @@
+// Custom Action: CL.TE Smuggling Check
+// Content-Length (4) lies short; Transfer-Encoding: chunked is also present.
+// If the front-end trusts CL and the back-end trusts TE, the back-end is left
+
+var body = "1\r\nA\r\nX";
+
+var request = requestResponse.request()
+    .withMethod("POST")
+    .withBody(body)
+    .withUpdatedHeader("Content-Length", "4")
+    .withUpdatedHeader("Transfer-Encoding", "chunked");
+
+var options = RequestOptions.requestOptions()
+    .withHttpMode(HttpMode.HTTP_1)
+    .withResponseTimeout(10000); // adjust if you expect a longer hang
+
+var sent = api.http().sendRequest(request, options);
+
+// Reflect exactly what was sent/received in this Repeater tab
+httpEditor.requestPane().set(sent.request().toByteArray());
+if (sent.response() != null) {
+    httpEditor.responsePane().set(sent.response().toByteArray());
+}
+
+// Report timing
+if (sent.timingData().isPresent()) {
+    var timing = sent.timingData().get();
+    var ttfb = timing.timeBetweenRequestSentAndStartOfResponse();
+    var ttlb = timing.timeBetweenRequestSentAndEndOfResponse();
+    logging.logToOutput("[CL.TE] TTFB: " + (ttfb != null ? ttfb.toMillis() + " ms" : "n/a")
+        + " | TTLB: " + (ttlb != null ? ttlb.toMillis() + " ms" : "n/a"));
+} else {
+    logging.logToOutput("[CL.TE] No response / connection likely hung (possible vuln signal).");
+}
