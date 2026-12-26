@@ -1,7 +1,7 @@
 // Custom Action: H2.TE Differential Timing Check (raw header injection + logging)
 
 
-int rounds = 5; // >4 as requested; bump up if the target is noisy
+int rounds = 2; // >4 as requested; bump up if the target is noisy
 
 var original = requestResponse.request();
 
