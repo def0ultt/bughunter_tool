@@ -1,0 +1,141 @@
+
+
+int rounds = 1; 
+int fakeContentLength = 15; // any value > actual body size (0) works
+
+var original = requestResponse.request();
+
+// ---- Baseline request (clean GET, no CL games) ----
+var baselineRequest = original
+    .withMethod("GET")
+    .withRemovedHeader("Content-Length")
+    .withRemovedHeader("Transfer-Encoding")
+    .withBody("");
+
+// ---- Probe request (POST, 0-byte body, Content-Length lies long) ----
+// Built via raw-text reconstruction so Content-Length survives even though
+// the real body is 0 bytes (Burp's object model otherwise drops a
+// Content-Length header outright when the body is empty).
+var staged = original
+    .withMethod("POST")
+    .withRemovedHeader("Content-Length")
+    .withRemovedHeader("Transfer-Encoding")
+    .withUpdatedHeader("Content-Type", "application/x-www-form-urlencoded")
+    .withBody("");
+
+var rawText = staged.toString().replaceFirst(
+    "(?i)(Host:[^\\r\\n]*\\r\\n)",
+    "$1Content-Length: " + fakeContentLength + "\r\n"
+);
+
+var probeRequest = HttpRequest.httpRequest(staged.httpService(), ByteArray.byteArray(rawText));
+
+logging.logToOutput("===== BASELINE REQUEST (pre-send) =====");
+logging.logToOutput(baselineRequest.toString());
+logging.logToOutput("===== PROBE REQUEST (pre-send) =====");
+logging.logToOutput(probeRequest.toString());
+
+var http2Options = RequestOptions.requestOptions()
+    .withHttpMode(HttpMode.HTTP_2)
+    .withResponseTimeout(15000);
+
+var http2ForcedOptions = RequestOptions.requestOptions()
+    .withHttpMode(HttpMode.HTTP_2_IGNORE_ALPN)
+    .withResponseTimeout(15000);
+
+// Sends a request over HTTP_2; if the actual-sent request came back as
+// HTTP/1.1 (silent ALPN-negotiation fallback), retries once forcing h2.
+java.util.function.Function<HttpRequest, HttpRequestResponse> sendForcedH2 = (req) -> {
+    var result = api.http().sendRequest(req, http2Options);
+    boolean gotHttp1 = result.request() != null && result.request().toString().contains("HTTP/1.1");
+    if (gotHttp1) {
+        logging.logToOutput("!! HttpMode.HTTP_2 fell back to HTTP/1.1 -> retrying with HTTP_2_IGNORE_ALPN !!");
+        result = api.http().sendRequest(req, http2ForcedOptions);
+        boolean stillHttp1 = result.request() != null && result.request().toString().contains("HTTP/1.1");
+        if (stillHttp1) {
+            logging.logToOutput("!! Still HTTP/1.1 after forced retry — target/connection may not support h2 here !!");
+        }
+    }
+    return result;
+};
+
+var baselineTimes = new java.util.ArrayList<Long>();
+var probeTimes = new java.util.ArrayList<Long>();
+HttpRequestResponse lastBaseline = null;
+HttpRequestResponse lastProbe = null;
+
+for (int i = 0; i < rounds; i++) {
+    var b = sendForcedH2.apply(baselineRequest);
+    lastBaseline = b;
+
+    logging.logToOutput("--- Baseline round " + (i + 1) + " ACTUAL SENT REQUEST ---");
+    logging.logToOutput(b.request().toString());
+    if (b.response() != null) {
+        logging.logToOutput("--- Baseline round " + (i + 1) + " response status: " + b.response().statusCode());
+    } else {
+        logging.logToOutput("--- Baseline round " + (i + 1) + ": no response");
+    }
+
+    baselineTimes.add(
+        b.timingData().isPresent() && b.timingData().get().timeBetweenRequestSentAndStartOfResponse() != null
+            ? b.timingData().get().timeBetweenRequestSentAndStartOfResponse().toMillis()
+            : -1L
+    );
+
+    // Keep this Repeater tab updated round by round
+    httpEditor.requestPane().set(b.request().toByteArray());
+    if (b.response() != null) {
+        httpEditor.responsePane().set(b.response().toByteArray());
+    }
+}
+
+for (int i = 0; i < rounds; i++) {
+    var p = sendForcedH2.apply(probeRequest);
+    lastProbe = p;
+
+    logging.logToOutput("--- Probe round " + (i + 1) + " ACTUAL SENT REQUEST ---");
+    logging.logToOutput(p.request().toString());
+    if (p.response() != null) {
+        logging.logToOutput("--- Probe round " + (i + 1) + " response status: " + p.response().statusCode());
+    } else {
+        logging.logToOutput("--- Probe round " + (i + 1) + ": no response");
+    }
+
+    probeTimes.add(
+        p.timingData().isPresent() && p.timingData().get().timeBetweenRequestSentAndStartOfResponse() != null
+            ? p.timingData().get().timeBetweenRequestSentAndStartOfResponse().toMillis()
+            : -1L
+    );
+
+    // Keep this Repeater tab updated round by round
+    httpEditor.requestPane().set(p.request().toByteArray());
+    if (p.response() != null) {
+        httpEditor.responsePane().set(p.response().toByteArray());
+    }
+}
+
+// Leave the tab showing the final probe result
+if (lastProbe != null) {
+    httpEditor.requestPane().set(lastProbe.request().toByteArray());
+    if (lastProbe.response() != null) {
+        httpEditor.responsePane().set(lastProbe.response().toByteArray());
+    }
+}
+
+double baselineAvg = baselineTimes.stream().filter(t -> t >= 0).mapToLong(Long::longValue).average().orElse(-1);
+long baselineTimeouts = baselineTimes.stream().filter(t -> t < 0).count();
+double probeAvg = probeTimes.stream().filter(t -> t >= 0).mapToLong(Long::longValue).average().orElse(-1);
+long probeTimeouts = probeTimes.stream().filter(t -> t < 0).count();
+
+logging.logToOutput("---- H2.CL Differential Timing (" + rounds + " rounds each, fake CL=" + fakeContentLength + ") ----");
+logging.logToOutput("Baseline: " + baselineTimes + " ms");
+logging.logToOutput("Probe:    " + probeTimes + " ms");
+logging.logToOutput(String.format("Baseline avg: %.1f ms | timeouts: %d/%d", baselineAvg, baselineTimeouts, rounds));
+logging.logToOutput(String.format("Probe avg:    %.1f ms | timeouts: %d/%d", probeAvg, probeTimeouts, rounds));
+
+boolean consistentStall = probeTimeouts >= (rounds / 2)
+    || (baselineAvg > 0 && probeAvg > 0 && probeAvg > baselineAvg * 3);
+
+logging.logToOutput(consistentStall
+    ? "[H2.CL] Consistent stall vs baseline -> possible H2.CL smuggling. Confirm with a paired connection test."
+    : "[H2.CL] No consistent differential -> inconclusive.");
